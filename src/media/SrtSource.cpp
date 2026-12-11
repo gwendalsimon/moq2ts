@@ -572,6 +572,10 @@ void SrtSource::shutdown() {
     // been joined. Safe to call when SRT was never started.
     if (srtInitialized()) {
         srt_cleanup();
+        // Back to libsrt's own handler: a line that libsrt logs later, from
+        // its static destructors at exit, must not reach the rate limiter and
+        // sink, whose statics may be gone by then.
+        srt_setloghandler(nullptr, nullptr);
         srtInitialized() = false;
     }
 }
