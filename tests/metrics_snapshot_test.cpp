@@ -10,6 +10,9 @@
 #include <QStringList>
 
 #include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -21,6 +24,7 @@
 #include "media/SourceGapLog.h"
 #include "media/SrtSource.h"
 #include "publish/MoqxrPublisher.h"
+#include "publish/RedundantPublisher.h"
 
 #ifndef MOQ2TS_METRICS_GOLDEN
 #error "MOQ2TS_METRICS_GOLDEN must name the golden file"
@@ -303,6 +307,119 @@ void testCollectorWithMockPublisher() {
 // The session state: a relay that asks for a track in its PUBLISH_OK sends
 // no SUBSCRIBE, so the forwarded tracks, not the subscriptions, tell
 // publishing from waiting for a subscriber.
+// The collector against a reloadable redundant publisher of mock paths: the
+// paths are listed by id, a removed path's series go away while the others
+// keep their label and counters, the pulled time goes on once every first
+// path is replaced, and scrapes during the reloads are safe.
+void testCollectorAcrossReloads() {
+    moq2ts::PublishConfig cfg;
+    cfg.moqEndpoints = {QStringLiteral("mock://a"), QStringLiteral("mock://b")};
+    cfg.moqEndpoint = cfg.moqEndpoints.front();
+    cfg.namespaceName = QStringLiteral("live/ch1");
+    cfg.closeDelayMs = 0;
+    cfg.fragmentDurationMs = 0;  // the mock paths do not pace their Objects
+    moq2ts::RedundantPublisher publisher;
+    publisher.setReloadable(true);
+    publisher.setTimeouts(std::chrono::milliseconds(500), std::chrono::milliseconds(500));
+    moq2ts::PublisherMetrics metrics(cfg, "1.4.0", "transparent");
+    expect(publisher.connect(cfg), "reloads: the mock paths connect");
+    moq2ts::MoqxrPublisher single;  // as in the CLI: unused with several relays
+    metrics.watch(single, &publisher);
+
+    // A scraper, as the endpoint's thread, all along the publish.
+    std::atomic<bool> scraping{true};
+    std::atomic<int> scrapes{0};
+    std::thread scraper([&] {
+        while (scraping.load()) {
+            const std::string text = moq2ts::renderPrometheusMetrics(metrics.collect(), false);
+            if (!text.empty()) {
+                ++scrapes;
+            }
+        }
+    });
+
+    const auto ids = [&metrics] {
+        std::vector<int> out;
+        for (const moq2ts::PathMetrics& path : metrics.collect().paths) {
+            out.push_back(path.index);
+        }
+        return out;
+    };
+    const auto pulled = [&metrics](int id) -> std::int64_t {
+        for (const moq2ts::PathMetrics& path : metrics.collect().paths) {
+            if (path.index == id) {
+                return path.pulledObjects;
+            }
+        }
+        return -1;
+    };
+    const auto pulledTime = [&metrics] {
+        const moq2ts::MetricsInputs in = metrics.collect();
+        return in.lastPulledUnixSeconds.count("mux-1") ? in.lastPulledUnixSeconds.at("mux-1") : 0.0;
+    };
+
+    // Groups of 5 Objects. At Group 10, c and d replace a and b; at Group 20,
+    // d goes; then 10 more Groups. The producer is the thread that reloads.
+    int produced = 0;
+    double firstPathsTime = 0;
+    std::vector<int> afterReplace;
+    std::int64_t cBeforeRemoval = -1;
+    std::vector<int> afterRemoval;
+    std::int64_t cAfterRemoval = -1;
+    double lastTime = 0;
+    std::atomic<bool> running{true};
+    const auto next = [&]() -> std::optional<moq2ts::PublishedObject> {
+        const int group = produced / 5;
+        if (produced % 5 == 0) {
+            metrics.sample();
+            if (group == 10) {
+                publisher.applyEndpoints({QStringLiteral("mock://c"), QStringLiteral("mock://d")});
+                metrics.sample();
+            } else if (group == 12) {
+                firstPathsTime = pulledTime();  // a and b have ended by now
+            } else if (group == 15) {
+                afterReplace = ids();
+            } else if (group == 20) {
+                cBeforeRemoval = pulled(2);
+                publisher.applyEndpoints({QStringLiteral("mock://c")});
+                metrics.sample();
+            } else if (group == 25) {
+                afterRemoval = ids();
+                cAfterRemoval = pulled(2);
+            } else if (group == 30) {
+                lastTime = pulledTime();
+                return std::nullopt;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        moq2ts::PublishedObject object;
+        object.trackName = QStringLiteral("mux-1");
+        object.groupId = static_cast<std::uint64_t>(group);
+        object.objectId = static_cast<std::uint64_t>(produced % 5);
+        object.startsGroup = produced % 5 == 0;
+        object.payload = QByteArray(100, 'x');
+        ++produced;
+        return object;
+    };
+    expect(publisher.publishLiveObjects(cfg, QStringLiteral("mux-1"), {}, QByteArray(50, 'c'), next, running),
+           "reloads: the publish runs");
+    scraping.store(false);
+    scraper.join();
+
+    expect(afterReplace == (std::vector<int>{2, 3}), "reloads: the replacing paths are listed as 2 and 3");
+    expect(firstPathsTime > 0 && lastTime > firstPathsTime,
+           "reloads: the pulled time goes on once every first path is replaced");
+    expect(afterRemoval == std::vector<int>{2}, "reloads: the removed path 3 goes away, path 2 stays");
+    expect(cBeforeRemoval > 0 && cAfterRemoval > cBeforeRemoval,
+           "reloads: path 2 keeps its counter across the removal (" + std::to_string(cBeforeRemoval) + " then " +
+               std::to_string(cAfterRemoval) + ")");
+    const std::string text = moq2ts::renderPrometheusMetrics(metrics.collect(), true);
+    expect(contains(text, "moq_publisher_objects_pulled_total{path=\"2\"") &&
+               !contains(text, "{path=\"3\"") && !contains(text, "{path=\"0\"") && !contains(text, "{path=\"1\""),
+           "reloads: only path 2 has series");
+    expect(scrapes.load() > 0, "reloads: scrapes ran during the reloads");
+}
+
 void testSessionState() {
     using moq2ts::SessionStateInputs;
     using moq2ts::sessionState;
@@ -348,6 +465,7 @@ int main(int argc, char** argv) {
     testInfo();
     testCountersKeepGoingUp();
     testCollectorWithMockPublisher();
+    testCollectorAcrossReloads();
     testSessionState();
     if (g_failures == 0) {
         std::printf("metrics snapshot tests passed\n");

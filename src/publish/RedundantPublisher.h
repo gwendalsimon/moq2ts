@@ -117,11 +117,18 @@ public:
     // dropped_objects=… dropped_bytes=…" for the line printed at exit.
     QString pathFinalFields(int path) const;
 
-    // The /metrics figures of path index: its MoqxrPublisher's (see
-    // MoqxrPublisher::fillPathMetrics), what it pulled, and its queue.
-    void fillPathMetrics(int path, PathMetrics& out) const;
-    // The MoqxrPublisher of path index, null for a test path. The paths
-    // exist once connect() has run.
+    // The /metrics figures of path id: its MoqxrPublisher's (see
+    // MoqxrPublisher::fillPathMetrics), what it pulled, and its queue. False,
+    // with out untouched, when the path no longer publishes.
+    bool fillPathMetrics(int path, PathMetrics& out) const;
+    // MoqxrPublisher::sample() on each path that publishes.
+    void samplePaths() const;
+    // Calls visit with the id and MoqxrPublisher of each path that publishes,
+    // under the paths lock: visit must not call back into this object.
+    void forEachPathPublisher(const std::function<void(int, MoqxrPublisher&)>& visit) const;
+    // The MoqxrPublisher of path id, null for a test path or a path that no
+    // longer publishes. The paths exist once connect() has run. A reload may
+    // release it: use it at once, from the thread that reloads.
     MoqxrPublisher* pathPublisher(int path) const;
 
 signals:

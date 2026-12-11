@@ -614,9 +614,14 @@ QString RedundantPublisher::pathFinalFields(int id) const {
         .arg(counters.droppedBytes);
 }
 
-void RedundantPublisher::fillPathMetrics(int index, PathMetrics& out) const {
-    const Path& path = *m_paths.at(static_cast<std::size_t>(index));
-    out.index = index;
+bool RedundantPublisher::fillPathMetrics(int id, PathMetrics& out) const {
+    std::lock_guard lock(m_pathsMutex);
+    const auto live = std::find_if(m_paths.begin(), m_paths.end(), [id](const PathPtr& p) { return p->id == id; });
+    if (live == m_paths.end()) {
+        return false;
+    }
+    const Path& path = **live;
+    out.index = id;
     if (path.moqxr != nullptr) {
         path.moqxr->fillPathMetrics(out);
     }
@@ -628,10 +633,31 @@ void RedundantPublisher::fillPathMetrics(int index, PathMetrics& out) const {
     out.queueBytes = counters.queuedBytes;
     out.droppedObjects = counters.droppedObjects;
     out.droppedBytes = counters.droppedBytes;
+    return true;
 }
 
-MoqxrPublisher* RedundantPublisher::pathPublisher(int index) const {
-    return m_paths.at(static_cast<std::size_t>(index))->moqxr;
+void RedundantPublisher::samplePaths() const {
+    std::lock_guard lock(m_pathsMutex);
+    for (const PathPtr& path : m_paths) {
+        if (path->moqxr != nullptr) {
+            path->moqxr->sample();
+        }
+    }
+}
+
+void RedundantPublisher::forEachPathPublisher(const std::function<void(int, MoqxrPublisher&)>& visit) const {
+    std::lock_guard lock(m_pathsMutex);
+    for (const PathPtr& path : m_paths) {
+        if (path->moqxr != nullptr) {
+            visit(path->id, *path->moqxr);
+        }
+    }
+}
+
+MoqxrPublisher* RedundantPublisher::pathPublisher(int id) const {
+    std::lock_guard lock(m_pathsMutex);
+    const auto live = std::find_if(m_paths.begin(), m_paths.end(), [id](const PathPtr& p) { return p->id == id; });
+    return live != m_paths.end() ? (*live)->moqxr : nullptr;
 }
 
 } // namespace moq2ts

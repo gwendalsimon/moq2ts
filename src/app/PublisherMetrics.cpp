@@ -42,18 +42,6 @@ std::string PublisherMetrics::transportName(const QString& endpoint) {
 void PublisherMetrics::watch(MoqxrPublisher& publisher, RedundantPublisher* redundant) {
     m_publisher = &publisher;
     m_redundant = redundant;
-    // All emitted from publish threads, hence direct.
-    const auto followPulls = [this](MoqxrPublisher& path, bool countTotals) {
-        QObject::connect(&path, &MoqxrPublisher::framePublished, &path,
-                         [this, countTotals](const QString& track, int64_t bytes, int64_t objects) {
-                             if (countTotals) {
-                                 m_pulledObjects.store(objects, std::memory_order_relaxed);
-                                 m_pulledBytes.store(bytes, std::memory_order_relaxed);
-                             }
-                             recordPulled(track, bytes, objects);
-                         },
-                         Qt::DirectConnection);
-    };
     if (redundant == nullptr) {
         followPulls(publisher, true);
         QObject::connect(&publisher, &MoqxrPublisher::groupOpened, &publisher,
@@ -62,13 +50,30 @@ void PublisherMetrics::watch(MoqxrPublisher& publisher, RedundantPublisher* redu
     }
     // Each path counts its own pulls (RedundantPublisher's totals); the
     // newest pull of any path dates the track.
-    for (int path = 0; path < redundant->pathCount(); ++path) {
-        if (MoqxrPublisher* pathPublisher = redundant->pathPublisher(path)) {
-            followPulls(*pathPublisher, false);
-        }
-    }
+    followNewPaths();
     QObject::connect(redundant, &RedundantPublisher::groupOpened, redundant,
                      [this](const QString& track, qulonglong) { recordGroupOpened(track); }, Qt::DirectConnection);
+}
+
+void PublisherMetrics::followPulls(MoqxrPublisher& path, bool countTotals) {
+    // Emitted from the path's publish thread, hence direct.
+    QObject::connect(&path, &MoqxrPublisher::framePublished, &path,
+                     [this, countTotals](const QString& track, int64_t bytes, int64_t objects) {
+                         if (countTotals) {
+                             m_pulledObjects.store(objects, std::memory_order_relaxed);
+                             m_pulledBytes.store(bytes, std::memory_order_relaxed);
+                         }
+                         recordPulled(track, bytes, objects);
+                     },
+                     Qt::DirectConnection);
+}
+
+void PublisherMetrics::followNewPaths() {
+    m_redundant->forEachPathPublisher([this](int id, MoqxrPublisher& path) {
+        if (m_followed.insert(id).second) {
+            followPulls(path, false);
+        }
+    });
 }
 
 void PublisherMetrics::recordPulled(const QString& track, std::int64_t, std::int64_t) {
@@ -92,13 +97,10 @@ void PublisherMetrics::setMediaTotals(std::int64_t objects, std::int64_t bytes) 
     m_hasMedia.store(true, std::memory_order_relaxed);
 }
 
-void PublisherMetrics::sample() const {
+void PublisherMetrics::sample() {
     if (m_redundant != nullptr) {
-        for (int path = 0; path < m_redundant->pathCount(); ++path) {
-            if (const MoqxrPublisher* pathPublisher = m_redundant->pathPublisher(path)) {
-                pathPublisher->sample();
-            }
-        }
+        followNewPaths();
+        m_redundant->samplePaths();
     } else if (m_publisher != nullptr) {
         m_publisher->sample();
     }
@@ -116,10 +118,13 @@ MetricsInputs PublisherMetrics::collect() const {
     in.uptimeSeconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - m_startSteady).count());
     if (m_redundant != nullptr) {
-        for (int path = 0; path < m_redundant->pathCount(); ++path) {
+        // By id: a path removed by a reload drops out, the others keep their
+        // label.
+        for (const int path : m_redundant->pathIds()) {
             PathMetrics metrics;
-            m_redundant->fillPathMetrics(path, metrics);
-            in.paths.push_back(std::move(metrics));
+            if (m_redundant->fillPathMetrics(path, metrics)) {
+                in.paths.push_back(std::move(metrics));
+            }
         }
     } else if (m_publisher != nullptr) {
         PathMetrics metrics;

@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "MetricsSnapshot.h"
@@ -44,8 +45,9 @@ public:
 
     MetricsInputs collect() const;
     // Reads each relay connection for what is gone once it ends (see
-    // MoqxrPublisher::sample()). The CLI calls it every 200 ms.
-    void sample() const;
+    // MoqxrPublisher::sample()), and follows the pulls of a path a reload
+    // added. The CLI calls it every 200 ms, from the thread that reloads.
+    void sample();
 
     // Thread-safe recorders, public for tests.
     void recordPulled(const QString& track, std::int64_t totalBytes, std::int64_t totalObjects);
@@ -55,6 +57,13 @@ public:
     static std::string transportName(const QString& endpoint);
 
 private:
+    // Dates the tracks with path's pulls; countTotals: path is the only one.
+    // The connection ends when path is destroyed (a reload releases a
+    // removed path's publisher once its publish has ended).
+    void followPulls(MoqxrPublisher& path, bool countTotals);
+    // Follows each path of m_redundant not followed yet.
+    void followNewPaths();
+
     std::string m_version;
     std::string m_sdkVersion;
     std::string m_draft;
@@ -66,6 +75,9 @@ private:
 
     MoqxrPublisher* m_publisher = nullptr;
     RedundantPublisher* m_redundant = nullptr;
+    // The ids of the paths of m_redundant followed so far (ids are never
+    // reused). Used from the thread that calls watch() and sample().
+    std::set<int> m_followed;
 
     mutable std::mutex m_mutex;
     std::map<std::string, std::uint64_t> m_groups;
