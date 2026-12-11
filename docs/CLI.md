@@ -209,6 +209,55 @@ ffmpeg -re -i input.ts -c copy -f mpegts \
   "srt://<publisher-host>:9000?mode=caller&pkt_size=1316"
 ```
 
+### Encryption
+
+An encrypted SRT feed needs the same passphrase at both ends. moq2ts reads its
+passphrase from the file that `passphrase_file` names, never from the JSON file
+or the command line, in either mode:
+
+```json
+{
+  "srt_callers": [
+    {
+      "id": "encoder1",
+      "srt": {
+        "mode": "listener", "host": "0.0.0.0", "port": 9000, "latency_ms": 400,
+        "passphrase_file": "/run/credentials/moq2ts.service/srt-pass",
+        "pbkeylen": 16
+      }
+    }
+  ]
+}
+```
+
+The two keys follow these rules:
+
+- `passphrase_file` is the absolute path of a file that holds the passphrase
+  alone, 10 to 79 bytes. moq2ts drops one trailing newline (LF or CRLF) and
+  reads the file once, at start. A file that its group or others may read,
+  write, or run stops moq2ts at start (`chmod 600` or `chmod 400`). A systemd
+  credential (`LoadCredential=`, mode 0400) passes. Windows, which builds no
+  SRT ingest, would skip the mode check.
+- `pbkeylen` is the AES key length in bytes: 16, 24, or 32. Without it, or with
+  0, libsrt chooses. It needs `passphrase_file`.
+
+The log names neither the passphrase nor its file. For each caller that reaches
+a listener, moq2ts logs the caller's address and socket id. libsrt rejects a
+caller with another passphrase (`BADSECRET`) or with none (`UNSECURE`), and its
+warning names the same socket id:
+
+```
+[SRT] caller [::1]:47203 (@459675390)
+16:20:17.869841/SRT:RcvQ:w1!W:SRT.cn: @459675390:newConnection: connection rejected due to: INTERNAL REJECTION - ERROR:BADSECRET
+```
+
+moq2ts sets libsrt's log level to warnings so that the rejection shows, and
+prints at most 5 libsrt lines and 5 caller lines a second. A second that drops
+lines ends with one summary, such as `[srt] suppressed 95 caller lines`, so a
+caller that retries at once with a wrong passphrase cannot flood the log. In
+caller mode, a rejected connection's error ends with the reason, for example
+`(rejected: Incorrect passphrase)`.
+
 **SRT ingest always uses unmodified carriage** (`--publish-multiplex` says so
 explicitly). A contribution feed is forwarded as received, so the per-program
 options (`--retain-si`, `--si`, `--retain-null`) do not apply and are ignored; passing

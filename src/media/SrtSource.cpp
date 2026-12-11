@@ -1,5 +1,6 @@
 #include "SrtSource.h"
 
+#include "LogRateLimiter.h"
 #include "SourceGapLog.h"
 #include "TsRingBuffer.h"
 
@@ -11,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <limits.h>
@@ -28,20 +30,86 @@ bool& srtInitialized() {
     return initialized;
 }
 
+// SRT log lines: at most kLinesPerSecond a second from libsrt, and as many of
+// moq2ts's "[SRT] caller" lines, each with a one-line summary of the rest, so
+// that a caller retrying at once (with a wrong passphrase, say) or a lossy link
+// cannot flood the log. Nothing reads the text of libsrt's lines.
+constexpr int kLinesPerSecond = 5;
+
+LogRateLimiter& libsrtLines() {
+    static LogRateLimiter limiter(kLinesPerSecond);
+    return limiter;
+}
+
+LogRateLimiter& callerLines() {
+    static LogRateLimiter limiter(kLinesPerSecond);
+    return limiter;
+}
+
+std::mutex& logSinkMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::function<void(const std::string&)>& logSink() {
+    static std::function<void(const std::string&)> sink;
+    return sink;
+}
+
+void emitLogLine(std::string line) {
+    if (line.empty() || line.back() != '\n') {
+        line.push_back('\n');
+    }
+    std::lock_guard<std::mutex> lock(logSinkMutex());
+    if (logSink()) {
+        logSink()(line);
+    } else {
+        std::fputs(line.c_str(), stderr);
+        std::fflush(stderr);
+    }
+}
+
+void summarizeDropped(int dropped, const char* what) {
+    if (dropped > 0) {
+        emitLogLine("[srt] suppressed " + std::to_string(dropped) + " " + what + " lines");
+    }
+}
+
+// libsrt's log handler, from its own threads.
+void rateLimitedSrtLog(void*, int, const char*, int, const char*, const char* message) {
+    int dropped = 0;
+    const bool allowed = libsrtLines().allow(LogRateLimiter::Clock::now(), dropped);
+    summarizeDropped(dropped, "libsrt");
+    if (allowed) {
+        emitLogLine(message);
+    }
+}
+
+// The summary of a second that dropped lines, when no further line came to
+// print it.
+void flushLogSummaries() {
+    const auto now = LogRateLimiter::Clock::now();
+    summarizeDropped(libsrtLines().takeEnded(now), "libsrt");
+    summarizeDropped(callerLines().takeEnded(now), "caller");
+}
+
 void ensureSrtInit() {
     if (!srtInitialized()) {
         srt_startup();
-        // libsrt logs warnings (LOG_NOTICE by default) on stderr, from its own
-        // threads. Errors only: moq2ts reports what matters from the return
-        // codes and statistics.
-        srt_setloglevel(LOG_ERR);
+        // libsrt logs on stderr, from its own threads, notices and above by
+        // default. Warnings and above: a listener learns of a caller it rejects
+        // (a wrong or missing passphrase, for one) only from libsrt's warning
+        // "@<socket id>:newConnection: connection rejected due to: ...", which
+        // the "[SRT] caller <address> (@<socket id>)" line pairs with an address.
+        srt_setloglevel(LOG_WARNING);
+        srt_setloghandler(nullptr, rateLimitedSrtLog);
         srtInitialized() = true;
     }
 }
 
 // Socket options shared by both modes. They must be set before connect/listen;
 // a listener's accepted sockets inherit them.
-void applyOptions(SRTSOCKET sock, const SrtSource::Config& cfg) {
+QString applyOptions(SRTSOCKET sock, const SrtSource::Config& cfg) {
     int latency = cfg.latencyMs;
     srt_setsockflag(sock, SRTO_RCVLATENCY, &latency, sizeof(latency));
     srt_setsockflag(sock, SRTO_PEERLATENCY, &latency, sizeof(latency));
@@ -59,6 +127,44 @@ void applyOptions(SRTSOCKET sock, const SrtSource::Config& cfg) {
     }
     int no = 0;
     srt_setsockflag(sock, SRTO_SNDSYN, &no, sizeof(no)); // non-blocking send (unused but safe)
+    // Encryption. The passphrase never goes into a message.
+    if (!cfg.passphrase.empty()) {
+        if (srt_setsockflag(sock, SRTO_PASSPHRASE, cfg.passphrase.data(), static_cast<int>(cfg.passphrase.size())) ==
+            SRT_ERROR) {
+            return QStringLiteral("SRT: the passphrase was refused: %1").arg(srt_getlasterror_str());
+        }
+        if (cfg.pbKeyLen != 0) {
+            int pbKeyLen = cfg.pbKeyLen;
+            if (srt_setsockflag(sock, SRTO_PBKEYLEN, &pbKeyLen, sizeof(pbKeyLen)) == SRT_ERROR) {
+                return QStringLiteral("SRT: pbkeylen %1 was refused: %2").arg(cfg.pbKeyLen).arg(srt_getlasterror_str());
+            }
+        }
+    }
+    return QString();
+}
+
+// "addr:port", or "[addr]:port" for IPv6.
+QString peerAddress(const sockaddr* peer) {
+    char host[NI_MAXHOST] = "?";
+    char port[NI_MAXSERV] = "?";
+    const socklen_t len = peer->sa_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    getnameinfo(peer, len, host, sizeof(host), port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    return peer->sa_family == AF_INET6 ? QStringLiteral("[%1]:%2").arg(QString::fromLatin1(host), QString::fromLatin1(port))
+                                       : QStringLiteral("%1:%2").arg(QString::fromLatin1(host), QString::fromLatin1(port));
+}
+
+// Called by libsrt for each caller, before the handshake completes: one line
+// with its address and socket id, so that libsrt's own line about a rejected
+// caller (wrong passphrase, for one), which names the socket id, can be paired
+// with an address.
+int logIncomingCaller(void*, SRTSOCKET sock, int, const sockaddr* peer, const char*) {
+    int dropped = 0;
+    const bool allowed = callerLines().allow(LogRateLimiter::Clock::now(), dropped);
+    summarizeDropped(dropped, "caller");
+    if (allowed) {
+        emitLogLine(QStringLiteral("[SRT] caller %1 (@%2)").arg(peerAddress(peer)).arg(sock).toStdString());
+    }
+    return 0;
 }
 } // namespace
 
@@ -80,14 +186,24 @@ QString SrtSource::connect(const Config& cfg, int& sockOut) {
         return QStringLiteral("SRT: srt_create_socket failed: %1").arg(srt_getlasterror_str());
     }
 
-    applyOptions(sock, cfg);
+    if (const QString err = applyOptions(sock, cfg); !err.isEmpty()) {
+        srt_close(sock);
+        freeaddrinfo(res);
+        return err;
+    }
 
     // Connect (caller mode)
     if (srt_connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen)) == SRT_ERROR) {
-        const QString err = QStringLiteral("SRT: connect to %1:%2 failed: %3")
-                                .arg(QString::fromStdString(cfg.host))
-                                .arg(cfg.port)
-                                .arg(srt_getlasterror_str());
+        QString err = QStringLiteral("SRT: connect to %1:%2 failed: %3")
+                          .arg(QString::fromStdString(cfg.host))
+                          .arg(cfg.port)
+                          .arg(srt_getlasterror_str());
+        // A listener that rejected the handshake says why (a wrong or missing
+        // passphrase, for one).
+        const int reason = srt_getrejectreason(sock);
+        if (reason != SRT_REJ_UNKNOWN) {
+            err += QStringLiteral(" (rejected: %1)").arg(QString::fromLatin1(srt_rejectreason_str(reason)));
+        }
         srt_close(sock);
         freeaddrinfo(res);
         return err;
@@ -116,10 +232,14 @@ QString SrtSource::listen(const Config& cfg, int& listenSockOut) {
         freeaddrinfo(res);
         return QStringLiteral("SRT: srt_create_socket failed: %1").arg(srt_getlasterror_str());
     }
-    applyOptions(sock, cfg);
+    if (const QString err = applyOptions(sock, cfg); !err.isEmpty()) {
+        srt_close(sock);
+        freeaddrinfo(res);
+        return err;
+    }
 
     if (srt_bind(sock, res->ai_addr, static_cast<int>(res->ai_addrlen)) == SRT_ERROR ||
-        srt_listen(sock, 1) == SRT_ERROR) {
+        srt_listen_callback(sock, logIncomingCaller, nullptr) == SRT_ERROR || srt_listen(sock, 1) == SRT_ERROR) {
         const QString err = QStringLiteral("SRT: listen on %1:%2 failed: %3")
                                 .arg(QString::fromStdString(cfg.host))
                                 .arg(cfg.port)
@@ -288,6 +408,7 @@ void SrtSource::receiveLoop(int sock, int pipeFd, std::atomic<bool>& stopRequest
     }
 
     while (!stopRequested.load(std::memory_order_acquire)) {
+        flushLogSummaries();
         drainToPipe();
 
         // SRT's own receive-side counters, read once per second, data or not:
@@ -394,6 +515,7 @@ void SrtSource::listenLoop(int listenSock, int pipeFd, std::atomic<bool>& stopRe
     std::uint64_t written = 0;
     bool first = true;
     while (!stopRequested.load(std::memory_order_acquire)) {
+        flushLogSummaries();
         SRTSOCKET ready[2];
         int readyCount = 2;
         if (srt_epoll_wait(eid, ready, &readyCount, nullptr, nullptr, kAcceptPollMs, nullptr, nullptr,
@@ -428,6 +550,11 @@ void SrtSource::listenLoop(int listenSock, int pipeFd, std::atomic<bool>& stopRe
         }
     }
     srt_epoll_release(eid);
+}
+
+void SrtSource::setLogSink(std::function<void(const std::string&)> sink) {
+    std::lock_guard<std::mutex> lock(logSinkMutex());
+    logSink() = std::move(sink);
 }
 
 void SrtSource::close(int sock) {

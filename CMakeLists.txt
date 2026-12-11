@@ -209,6 +209,8 @@ endif()
 
 set(CORE_HEADERS
     src/app/PublishConfig.h
+    src/app/SrtConfigFile.cpp
+    src/app/SrtConfigFile.h
     src/media/LivePipeline.h
     src/media/LibavCaptureSource.h
     src/media/V4l2Capabilities.h
@@ -514,6 +516,12 @@ if(UNIX AND NOT APPLE AND MOQ2TS_ENABLE_SRT AND MOQ2TS_SRT_USABLE)
     target_link_libraries(moq2ts-srt-listener-tests PRIVATE moq2ts-core)
     add_test(NAME moq2ts-srt-listener-tests COMMAND moq2ts-srt-listener-tests)
     set_tests_properties(moq2ts-srt-listener-tests PROPERTIES TIMEOUT 60)
+    # A listener with a passphrase: the right key, a wrong one, none.
+    add_executable(moq2ts-srt-encryption-tests tests/srt_encryption_test.cpp)
+    target_include_directories(moq2ts-srt-encryption-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-srt-encryption-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-srt-encryption-tests COMMAND moq2ts-srt-encryption-tests)
+    set_tests_properties(moq2ts-srt-encryption-tests PROPERTIES TIMEOUT 60)
     add_executable(moq2ts-srt-link-stats-tests tests/srt_link_stats_test.cpp)
     target_include_directories(moq2ts-srt-link-stats-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(moq2ts-srt-link-stats-tests PRIVATE moq2ts-core)
@@ -581,6 +589,16 @@ if(UNIX AND NOT APPLE)
     add_executable(moq2ts-reconnect-policy-tests tests/reconnect_policy_test.cpp)
     target_include_directories(moq2ts-reconnect-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME moq2ts-reconnect-policy-tests COMMAND moq2ts-reconnect-policy-tests)
+
+    # --srt-config: the srt.json keys, and the passphrase file's checks.
+    add_executable(moq2ts-srt-config-file-tests tests/srt_config_file_test.cpp)
+    target_include_directories(moq2ts-srt-config-file-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-srt-config-file-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-srt-config-file-tests COMMAND moq2ts-srt-config-file-tests)
+    # The limit on SRT log lines (5 a second, and a summary of the rest).
+    add_executable(moq2ts-log-rate-limiter-tests tests/log_rate_limiter_test.cpp)
+    target_include_directories(moq2ts-log-rate-limiter-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME moq2ts-log-rate-limiter-tests COMMAND moq2ts-log-rate-limiter-tests)
 
     if(NOT MOQ2TS_BUILD_WITH_MOCK_MOQXR)
         add_executable(moq2ts-relay-unreachable-tests tests/relay_unreachable_test.cpp)

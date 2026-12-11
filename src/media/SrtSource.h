@@ -39,6 +39,10 @@ public:
         // Sized for a 6 Mbit/s CBR feed with plenty of margin; 0 = library default.
         int rcvBufBytes = 8 * 1024 * 1024;    // SRTO_RCVBUF
         int udpRcvBufBytes = 8 * 1024 * 1024; // SRTO_UDP_RCVBUF (kernel socket)
+        // Encryption: SRTO_PASSPHRASE when not empty (10 to 79 bytes), and
+        // SRTO_PBKEYLEN (16, 24, or 32; 0 lets libsrt choose). Never logged.
+        std::string passphrase;
+        int pbKeyLen = 0;
     };
 
     /// The health of the SRT link being received, as libsrt counts it since
@@ -105,6 +109,12 @@ public:
     static void listenLoop(int listenSock, int pipeFd, std::atomic<bool>& stopRequested,
                            const std::atomic<int>* resyncPid = nullptr, SourceGapLog* gaps = nullptr,
                            LinkStatsSnapshot* linkStats = nullptr);
+
+    /// Where the SRT log lines go: libsrt's, warnings and above, and the
+    /// "[SRT] caller <address> (@<socket id>)" line for each caller that
+    /// reaches a listener. Each kind is limited to 5 lines a second, plus a
+    /// "[srt] suppressed N ... lines" summary. stderr unless set; for tests.
+    static void setLogSink(std::function<void(const std::string&)> sink);
 
     /// Clean up the SRT socket.
     static void close(int sock);

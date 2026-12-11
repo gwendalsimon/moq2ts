@@ -38,6 +38,7 @@
 
 #ifdef MOQ2TS_HAS_MPTS
 #include "app/PublisherSpec.h"
+#include "app/SrtConfigFile.h"
 #include "media/MptsPipeline.h"
 #endif
 
@@ -636,40 +637,21 @@ int main(int argc, char** argv) {
         const QByteArray jsonData = configFile.readAll();
         configFile.close();
 
-        // Minimal JSON parsing for the srt_callers[0] entry
-        const QJsonDocument doc = QJsonDocument::fromJson(jsonData);
-        if (!doc.isObject()) {
-            logLine(stderr, "error", QStringLiteral("SRT config is not valid JSON"));
+        // The srt_callers[0] entry, and the passphrase file it may name.
+        moq2ts::SrtConfigFile srtFile;
+        if (const QString err = moq2ts::parseSrtConfigFile(jsonData, srtFile); !err.isEmpty()) {
+            logLine(stderr, "error", err);
             return 1;
         }
-        const QJsonArray callers = doc.object().value(QStringLiteral("srt_callers")).toArray();
-        if (callers.isEmpty()) {
-            logLine(stderr, "error", QStringLiteral("SRT config has no srt_callers entries"));
-            return 1;
+        const QString callerId = srtFile.id;
+        const moq2ts::SrtSource::Config& srtCfg = srtFile.srt;
+        const bool listener = srtCfg.mode == moq2ts::SrtSource::Config::Mode::Listener;
+        if (!srtCfg.passphrase.empty()) {
+            logLine(stderr, "srt",
+                    srtCfg.pbKeyLen != 0
+                        ? QStringLiteral("Encrypted: passphrase from passphrase_file, pbkeylen=%1").arg(srtCfg.pbKeyLen)
+                        : QStringLiteral("Encrypted: passphrase from passphrase_file, pbkeylen chosen by libsrt"));
         }
-        const QJsonObject caller = callers[0].toObject();
-        const QJsonObject srtObj = caller.value(QStringLiteral("srt")).toObject();
-        const QString callerId = caller.value(QStringLiteral("id")).toString(QStringLiteral("default"));
-
-        moq2ts::SrtSource::Config srtCfg;
-        const QString modeStr = srtObj.value(QStringLiteral("mode")).toString(QStringLiteral("caller"));
-        if (modeStr != QStringLiteral("caller") && modeStr != QStringLiteral("listener")) {
-            logLine(stderr, "error",
-                    QStringLiteral("SRT config: unknown mode '%1' (use \"caller\" or \"listener\")").arg(modeStr));
-            return 1;
-        }
-        const bool listener = modeStr == QStringLiteral("listener");
-        srtCfg.mode = listener ? moq2ts::SrtSource::Config::Mode::Listener : moq2ts::SrtSource::Config::Mode::Caller;
-        // A listener binds host; by default every interface.
-        srtCfg.host = srtObj.value(QStringLiteral("host"))
-                          .toString(listener ? QStringLiteral("0.0.0.0") : QStringLiteral("127.0.0.1"))
-                          .toStdString();
-        srtCfg.port = static_cast<uint16_t>(srtObj.value(QStringLiteral("port")).toInt(9000));
-        srtCfg.latencyMs = srtObj.value(QStringLiteral("latency_ms")).toInt(120);
-        // Optional receive-headroom overrides; absent keys keep the built-in defaults.
-        srtCfg.rcvBufBytes = srtObj.value(QStringLiteral("rcvbuf_bytes")).toInt(srtCfg.rcvBufBytes);
-        srtCfg.udpRcvBufBytes =
-            srtObj.value(QStringLiteral("udp_rcvbuf_bytes")).toInt(srtCfg.udpRcvBufBytes);
 
         if (listener) {
             logLine(stderr, "srt", QStringLiteral("Listener '%1': waiting for a caller on srt://%2:%3 (latency=%4ms)...")
