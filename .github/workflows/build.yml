@@ -6,6 +6,12 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: Build the Windows package
+        type: boolean
+        default: false
 
 # Allow the release job to create GitHub Releases and upload assets.
 permissions:
@@ -20,14 +26,16 @@ env:
   # newer SDK. Each platform archive ships include/ + lib/ of static libraries so
   # moq2ts links the real publisher (MOQ2TS_BUILD_WITH_MOCK_MOQXR=OFF) and the
   # produced binaries can connect to a real relay. OpenSSL is a system dependency.
-  MOQXR_VERSION: v0.3.2
+  MOQXR_VERSION: v0.4.25
 
 jobs:
   linux:
     name: linux (x86_64)
-    runs-on: ubuntu-latest
+    # The AppImages need the build host's glibc or newer, so this image sets the
+    # oldest distribution they run on.
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
@@ -78,6 +86,9 @@ jobs:
           done
           echo "skipped (need ../moqxr source): $(grep -l moqxr tests/*-guards.sh | tr '\n' ' ')"
 
+      - name: Interop client unit tests
+        run: python3 -m unittest discover -s interop -v
+
       - name: Package AppImage
         env:
           # Extract-and-run avoids needing FUSE on the runner image.
@@ -85,6 +96,7 @@ jobs:
           QMAKE: /usr/lib/qt6/bin/qmake6
           # linuxdeploy's appimage plugin names the output after this bare filename.
           OUTPUT: moq2ts-publisher-linux-x86_64.AppImage
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
           DESTDIR="$PWD/AppDir" cmake --install build --prefix /usr
@@ -101,8 +113,13 @@ jobs:
           EOF
           convert -size 256x256 xc:'#1565c0' \
             AppDir/usr/share/icons/hicolor/256x256/apps/moq2ts-publisher.png
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          # Fetch through the GitHub API, like the moqxr SDK: the direct
+          # releases/download links have returned 503 and 504 while the API
+          # still served the same assets.
+          gh release download continuous --repo linuxdeploy/linuxdeploy \
+            --pattern 'linuxdeploy-x86_64.AppImage'
+          gh release download continuous --repo linuxdeploy/linuxdeploy-plugin-qt \
+            --pattern 'linuxdeploy-plugin-qt-x86_64.AppImage'
           chmod +x linuxdeploy*.AppImage
           ./linuxdeploy-x86_64.AppImage --appdir AppDir --plugin qt \
             --desktop-file AppDir/usr/share/applications/moq2ts-publisher.desktop \
@@ -110,7 +127,36 @@ jobs:
           mkdir -p dist
           mv "$OUTPUT" dist/
 
-      - uses: actions/upload-artifact@v4
+      - name: Package CLI AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          QMAKE: /usr/lib/qt6/bin/qmake6
+          OUTPUT: moq2ts-cli-linux-x86_64.AppImage
+        run: |
+          set -eux
+          mkdir -p cli-appdir/usr/share/applications \
+                   cli-appdir/usr/share/icons/hicolor/256x256/apps
+          cat > cli-appdir/usr/share/applications/moq2ts-cli.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=moq2ts CLI
+          Exec=moq2ts-cli
+          Icon=moq2ts-cli
+          Categories=AudioVideo;
+          Terminal=true
+          EOF
+          convert -size 256x256 xc:'#1565c0' \
+            cli-appdir/usr/share/icons/hicolor/256x256/apps/moq2ts-cli.png
+          ./linuxdeploy-x86_64.AppImage --appdir cli-appdir --plugin qt \
+            --executable build/moq2ts-cli \
+            --desktop-file cli-appdir/usr/share/applications/moq2ts-cli.desktop \
+            --output appimage
+          mv "$OUTPUT" dist/
+          # The packaged CLI starts and prints its options.
+          chmod +x "dist/$OUTPUT"
+          "./dist/$OUTPUT" --help | grep -q -- --endpoint
+
+      - uses: actions/upload-artifact@v5
         with:
           name: moq2ts-linux
           path: dist/*.AppImage
@@ -120,12 +166,15 @@ jobs:
     name: macos (arm64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
           brew update
-          brew install qt ffmpeg openh264 opus openssl@3 srt pkg-config cmake ninja
+          # openssl@4: the moqxr SDK's picotls is built against the runner's
+          # default Homebrew OpenSSL (4.1 since moqxr v0.4.15) and needs
+          # OPENSSL_sk_set_cmp_thunks, which OpenSSL 3.x lacks.
+          brew install qt ffmpeg openh264 opus openssl@3 openssl@4 srt pkg-config cmake ninja
 
       - name: Fetch moqxr SDK
         env:
@@ -146,7 +195,7 @@ jobs:
           -DMOQ2TS_BUILD_WITH_MOCK_MOQXR=OFF
           -DMOQXR_SDK_DIR="$MOQXR_SDK_DIR"
           -DCMAKE_PREFIX_PATH="$(brew --prefix qt);$(brew --prefix)"
-          -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 
       - name: Build
         run: cmake --build build --parallel
@@ -155,11 +204,16 @@ jobs:
         run: |
           set -eux
           APP="build/moq2ts-publisher.app"
-          "$(brew --prefix qt)/bin/macdeployqt" "$APP" -verbose=1
+          # moq2ts-cli goes into the bundle so macdeployqt fixes up its Qt and
+          # library paths too; run it as moq2ts-publisher.app/Contents/MacOS/moq2ts-cli.
+          cp build/moq2ts-cli "$APP/Contents/MacOS/"
+          "$(brew --prefix qt)/bin/macdeployqt" "$APP" -verbose=1 \
+            -executable="$APP/Contents/MacOS/moq2ts-cli"
+          "$APP/Contents/MacOS/moq2ts-cli" --help | grep -q -- --endpoint
           mkdir -p dist
           ditto -c -k --keepParent "$APP" dist/moq2ts-publisher-macos.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: moq2ts-macos
           path: dist/moq2ts-publisher-macos.zip
@@ -167,9 +221,14 @@ jobs:
 
   windows:
     name: windows (x86_64)
-    runs-on: windows-2022
+    # Off by default: run it from a manual dispatch with "windows" set, or set
+    # the repository variable BUILD_WINDOWS to "true" to build it on every run.
+    if: ${{ inputs.windows || vars.BUILD_WINDOWS == 'true' }}
+    # The image moqxr releases its SDK on: its static libraries call MSVC STL
+    # helpers that an older toolset cannot link.
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # moqxr ships an MSVC-built Windows SDK, so moq2ts must also build with MSVC
       # (the MinGW ABI is incompatible). Qt comes from the official MSVC binaries
@@ -209,7 +268,7 @@ jobs:
         shell: pwsh
         run: |
           $env:PKG_CONFIG_PATH = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\lib\pkgconfig"
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S . -B build -A x64 `
             -DMOQ2TS_BUILD_WITH_MOCK_MOQXR=OFF `
             -DMOQXR_SDK_DIR="$env:MOQXR_SDK_DIR" `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
@@ -225,6 +284,7 @@ jobs:
           $stage = "dist\moq2ts-publisher"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item build\Release\moq2ts-publisher.exe $stage\
+          Copy-Item build\Release\moq2ts-cli.exe $stage\
           # Bundle the Qt runtime/plugins.
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations --compiler-runtime "$stage\moq2ts-publisher.exe"
           # Bundle the vcpkg codec DLLs (ffmpeg/openh264/opus and their deps).
@@ -234,19 +294,74 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist/moq2ts-publisher/* -DestinationPath dist/moq2ts-publisher-windows.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: moq2ts-windows
           path: dist/moq2ts-publisher-windows.zip
           if-no-files-found: error
 
+  interop-image:
+    name: interop client image
+    needs: linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Built for a pull request that can change the image, for a tag, and on
+      # request. Published for a tag only.
+      - name: Decide whether to build
+        id: decide
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            changed="$(git diff --name-only "$BASE_SHA...HEAD")"
+            grep -qE '^(interop/|src/|cmake/|CMakeLists\.txt$|\.dockerignore$|\.github/workflows/build\.yml$)' \
+              <<<"$changed" || build=false
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" != tag ]; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Build the image
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          set -eu
+          IMAGE=moq2ts-interop-client:ci bash interop/build.sh \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          docker run --rm moq2ts-interop-client:ci --list
+
+      - name: Publish the image
+        if: steps.decide.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          name=ghcr.io/openmoq/moq2ts-interop-client
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$GITHUB_REF_NAME" latest; do
+            docker tag moq2ts-interop-client:ci "$name:$tag"
+            docker push "$name:$tag"
+          done
+
   release:
     name: release
     needs: [linux, macos, windows]
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    # Windows is optional (see its job): a skipped Windows build still releases.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.linux.result == 'success' && needs.macos.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.windows.result) }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: artifacts
 

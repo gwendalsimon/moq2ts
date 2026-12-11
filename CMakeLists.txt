@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(moq2ts-ui
-    VERSION 0.1.0
+    VERSION 1.4.0
     DESCRIPTION "Cross-platform MOQ live publisher for H.264/AAC-Opus M2TS"
-    LANGUAGES CXX)
+    LANGUAGES C CXX)
 
 option(MOQ2TS_BUILD_WITH_MOCK_MOQXR "Build without linking to a moqxr SDK and use the mock publisher adapter" OFF)
+option(MOQ2TS_BUILD_RECEIVER "Build the moq5 MPEG-TS receiver CLI" OFF)
 option(MOQ2TS_ENABLE_OPENH264 "Enable OpenH264 integration for H.264 encoding" ON)
 option(MOQ2TS_ENABLE_LIBAV_AUDIO "Enable libavcodec/libavformat integration" ON)
 option(MOQ2TS_ENABLE_LIBOPUS "Enable libopus fallback audio encoder path" ON)
@@ -25,25 +26,34 @@ endif()
 #                 headless CLI (no Widgets, no display server required).
 set(QT_LIBS)
 set(CORE_QT_LIBS)
+# NETWORK_QT_LIBS -> Network, for the CLI's /metrics endpoint (MetricsServer).
+# Qt Network ships in qtbase with Qt Core, so no distro needs another package.
+set(NETWORK_QT_LIBS)
 if(NOT QT_DEFAULT_MAJOR_VERSION)
     set(QT_OPTIONAL_COMPONENTS)
     if(WIN32)
         list(APPEND QT_OPTIONAL_COMPONENTS Multimedia)
     endif()
 
-    find_package(Qt6 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS})
+    find_package(Qt6 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS} Network)
     if(Qt6_FOUND)
         list(APPEND QT_LIBS Qt6::Widgets)
         list(APPEND CORE_QT_LIBS Qt6::Core Qt6::Gui)
+        if(TARGET Qt6::Network)
+            list(APPEND NETWORK_QT_LIBS Qt6::Network)
+        endif()
         if(TARGET Qt6::Multimedia)
             list(APPEND QT_LIBS Qt6::Multimedia)
             add_compile_definitions(MOQ2TS_HAVE_QT_MULTIMEDIA)
         endif()
     else()
-        find_package(Qt5 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS})
+        find_package(Qt5 QUIET COMPONENTS Core Gui Widgets OPTIONAL_COMPONENTS ${QT_OPTIONAL_COMPONENTS} Network)
         if(Qt5_FOUND)
             list(APPEND QT_LIBS Qt5::Widgets)
             list(APPEND CORE_QT_LIBS Qt5::Core Qt5::Gui)
+            if(TARGET Qt5::Network)
+                list(APPEND NETWORK_QT_LIBS Qt5::Network)
+            endif()
             if(TARGET Qt5::Multimedia)
                 list(APPEND QT_LIBS Qt5::Multimedia)
                 add_compile_definitions(MOQ2TS_HAVE_QT_MULTIMEDIA)
@@ -154,7 +164,27 @@ if(MOQXR_PUBLISH_FOUND AND NOT MOQ2TS_BUILD_WITH_MOCK_MOQXR)
         find_package(OpenSSL REQUIRED)
     elseif(EXISTS "${MOQXR_SOURCE_DIR}/CMakeLists.txt" AND NOT TARGET openmoq_publisher_lib)
         set(OPENMOQ_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        # moq2ts receives SRT itself (SrtSource) and never uses moqxr's SRT
+        # ingest. Left on, moqxr links the default OpenSSL libsrt while FFmpeg's
+        # libavformat loads libsrt-gnutls. The two copies export the same
+        # symbols, and libsrt-gnutls's exit-time destructors then run against the
+        # other copy's state: a SIGSEGV on every exit, after srt_cleanup().
+        set(OPENMOQ_ENABLE_SRT OFF CACHE BOOL "" FORCE)
+        # moqxr hides the pkg-config search path while it configures picotls,
+        # then restores PKG_CONFIG_LIBDIR as an empty string when it was unset.
+        # pkg-config then searches no directory at all, so every
+        # pkg_check_modules below fails: libsrt among them, which loses the
+        # libsrt-gnutls choice further down. Put the variable back as it was.
+        if(DEFINED ENV{PKG_CONFIG_LIBDIR})
+            set(_moq2ts_pkg_config_libdir "$ENV{PKG_CONFIG_LIBDIR}")
+        endif()
         add_subdirectory("${MOQXR_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/moqxr" EXCLUDE_FROM_ALL)
+        if(DEFINED _moq2ts_pkg_config_libdir)
+            set(ENV{PKG_CONFIG_LIBDIR} "${_moq2ts_pkg_config_libdir}")
+            unset(_moq2ts_pkg_config_libdir)
+        else()
+            unset(ENV{PKG_CONFIG_LIBDIR})
+        endif()
     endif()
 endif()
 
@@ -163,6 +193,8 @@ endif()
 # GUI executable and the headless CLI link. It uses Qt types but only Core + Gui at
 # runtime (QImage lives in QtGui), so it never pulls in Widgets or a display server.
 set(CORE_SOURCES
+    src/app/MetricsSnapshot.cpp
+    src/app/PublisherMetrics.cpp
     src/media/LivePipeline.cpp
     src/media/LibavCaptureSource.cpp
     src/media/V4l2Capabilities.cpp
@@ -170,6 +202,7 @@ set(CORE_SOURCES
     src/media/M2tsPacketizer.cpp
     src/media/MsftsMuxer.cpp
     src/publish/MoqxrPublisher.cpp
+    src/publish/RedundantPublisher.cpp
 )
 
 if(APPLE)
@@ -186,14 +219,21 @@ if(APPLE)
 endif()
 
 set(CORE_HEADERS
+    src/app/MetricsSnapshot.h
+    src/app/PrometheusWriter.h
+    src/app/PublisherMetrics.h
     src/app/PublishConfig.h
     src/media/LivePipeline.h
     src/media/LibavCaptureSource.h
     src/media/V4l2Capabilities.h
     src/media/LibavPreviewWorker.h
     src/media/M2tsPacketizer.h
+    src/media/SiTables.h
     src/media/MsftsMuxer.h
     src/publish/MoqxrPublisher.h
+    src/publish/ObjectLookahead.h
+    src/publish/PathQueue.h
+    src/publish/RedundantPublisher.h
 )
 
 add_library(moq2ts-core OBJECT ${CORE_SOURCES} ${CORE_HEADERS})
@@ -249,17 +289,48 @@ option(MOQ2TS_ENABLE_SRT "Build SRT ingest when libsrt is available" ON)
 # links it too. Both the library and the POSIX socket headers SrtSource.cpp needs are
 # optional, so the file itself is added conditionally below.
 pkg_check_modules(SRT IMPORTED_TARGET srt)
-# FFmpeg's libavformat is linked against libsrt-gnutls. If we additionally link
-# the default (OpenSSL) libsrt, BOTH copies are loaded into the process; they
-# export the same symbols and each runs its own exit-time destructors against
-# the other's uninitialised state, which segfaults during shutdown. When the
-# gnutls build is present, link that one so exactly one libsrt is loaded.
+# FFmpeg's libavformat links one libsrt flavor, and the process must load that
+# flavor only. If we additionally link the other one, BOTH copies are loaded;
+# they export the same symbols and each runs its own exit-time destructors
+# against the other's uninitialised state, which segfaults during shutdown.
+# Distro FFmpeg builds link libsrt-gnutls, but an FFmpeg built locally (under
+# /usr/local, say) links the default OpenSSL libsrt, so ask libavformat which
+# one it needs. MOQ2TS_AVFORMAT_SRT is "gnutls", "openssl", or empty when
+# libavformat does not use libsrt or cannot be inspected.
+set(MOQ2TS_AVFORMAT_SRT "")
+if(FFMPEG_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_library(MOQ2TS_AVFORMAT_LIB NAMES avformat
+        HINTS ${LIBAVFORMAT_LIBDIR} ${LIBAVFORMAT_LIBRARY_DIRS}
+        NO_DEFAULT_PATH)
+    if(NOT MOQ2TS_AVFORMAT_LIB)
+        find_library(MOQ2TS_AVFORMAT_LIB NAMES avformat)
+    endif()
+    if(MOQ2TS_AVFORMAT_LIB)
+        file(GET_RUNTIME_DEPENDENCIES
+            LIBRARIES "${MOQ2TS_AVFORMAT_LIB}"
+            RESOLVED_DEPENDENCIES_VAR _moq2ts_avformat_deps
+            UNRESOLVED_DEPENDENCIES_VAR _moq2ts_avformat_unresolved)
+        foreach(_dep IN LISTS _moq2ts_avformat_deps _moq2ts_avformat_unresolved)
+            get_filename_component(_dep_name "${_dep}" NAME)
+            if(_dep_name MATCHES "^libsrt-gnutls")
+                set(MOQ2TS_AVFORMAT_SRT "gnutls")
+            elseif(_dep_name MATCHES "^libsrt[.-]" AND NOT MOQ2TS_AVFORMAT_SRT)
+                set(MOQ2TS_AVFORMAT_SRT "openssl")
+            endif()
+        endforeach()
+        message(STATUS "libavformat (${MOQ2TS_AVFORMAT_LIB}) links libsrt flavor: ${MOQ2TS_AVFORMAT_SRT}")
+    endif()
+endif()
 find_library(SRT_GNUTLS_LIB
     NAMES libsrt-gnutls.so.1.5 libsrt-gnutls.so srt-gnutls
     PATHS /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/lib /usr/local/lib
     NO_DEFAULT_PATH)
 set(MOQ2TS_SRT_USABLE FALSE)
-if(SRT_FOUND AND SRT_GNUTLS_LIB)
+if(SRT_FOUND AND MOQ2TS_AVFORMAT_SRT STREQUAL "openssl")
+    message(STATUS "Linking the default libsrt to match FFmpeg and avoid a duplicate libsrt")
+    target_link_libraries(moq2ts-core PUBLIC PkgConfig::SRT)
+    set(MOQ2TS_SRT_USABLE TRUE)
+elseif(SRT_FOUND AND SRT_GNUTLS_LIB)
     message(STATUS "Linking libsrt-gnutls (${SRT_GNUTLS_LIB}) to match FFmpeg and avoid a duplicate libsrt")
     target_include_directories(moq2ts-core PUBLIC ${SRT_INCLUDE_DIRS})
     target_link_libraries(moq2ts-core PUBLIC ${SRT_GNUTLS_LIB})
@@ -287,6 +358,27 @@ if(MOQ2TS_ENABLE_SRT AND MOQ2TS_SRT_USABLE AND NOT WIN32)
     message(STATUS "SRT ingest enabled")
 else()
     message(STATUS "SRT ingest disabled (MOQ2TS_ENABLE_SRT=OFF, no libsrt, or unsupported platform); --srt-config will be rejected")
+endif()
+
+# Per-program (MPTS) publishing, as SRT ingest above: MptsFanOut.cpp and
+# MptsPipeline.cpp include POSIX headers (poll.h, unistd.h, fcntl.h, sys/stat.h)
+# that MSVC lacks, so the four MPTS files are compiled only on UNIX, and
+# MOQ2TS_HAS_MPTS tells the CLI whether --config can be honoured. The option
+# makes the excluded build reachable on a UNIX host, to test it.
+option(MOQ2TS_ENABLE_MPTS "Build per-program (MPTS) publishing, --config" ON)
+set(MOQ2TS_MPTS_BUILT FALSE)
+if(MOQ2TS_ENABLE_MPTS AND UNIX)
+    target_sources(moq2ts-core PRIVATE
+        src/media/PacketQueueDevice.cpp src/media/PacketQueueDevice.h
+        src/media/MptsFanOut.cpp src/media/MptsFanOut.h
+        src/media/MptsPipeline.cpp src/media/MptsPipeline.h
+        src/app/PublisherSpec.cpp src/app/PublisherSpec.h
+    )
+    target_compile_definitions(moq2ts-core PUBLIC MOQ2TS_HAS_MPTS)
+    set(MOQ2TS_MPTS_BUILT TRUE)
+    message(STATUS "Per-program (MPTS) publishing enabled")
+else()
+    message(STATUS "Per-program (MPTS) publishing disabled (MOQ2TS_ENABLE_MPTS=OFF or unsupported platform); --config will be rejected")
 endif()
 
 if(MOQXR_PUBLISH_FOUND)
@@ -367,15 +459,58 @@ set_target_properties(moq2ts-cli PROPERTIES
 )
 target_include_directories(moq2ts-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(moq2ts-cli PRIVATE moq2ts-core ${CORE_QT_LIBS})
+target_compile_definitions(moq2ts-cli PRIVATE MOQ2TS_VERSION="${PROJECT_VERSION}")
+# --metrics-port: the /metrics and /info endpoint (docs/METRICS.md).
+if(NETWORK_QT_LIBS)
+    target_sources(moq2ts-cli PRIVATE src/app/MetricsServer.cpp src/app/MetricsServer.h)
+    target_link_libraries(moq2ts-cli PRIVATE ${NETWORK_QT_LIBS})
+    target_compile_definitions(moq2ts-cli PRIVATE MOQ2TS_HAS_METRICS_SERVER)
+    message(STATUS "Metrics endpoint (--metrics-port) enabled")
+else()
+    message(STATUS "Qt Network not found: --metrics-port will be rejected")
+endif()
 
 install(TARGETS moq2ts-cli
     RUNTIME DESTINATION bin
 )
 
+if(MOQ2TS_BUILD_RECEIVER)
+    add_subdirectory(src/receive)
+endif()
 
-# Pure V4L2 mode-selection logic test (Linux only; no Qt/libav deps).
+# Publisher draft selection and Linux-only tests.
 if(UNIX AND NOT APPLE)
     enable_testing()
+    add_executable(moq2ts-moqt-draft-tests tests/moqt_draft_test.cpp)
+    target_include_directories(moq2ts-moqt-draft-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-moqt-draft-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-moqt-draft-tests COMMAND moq2ts-moqt-draft-tests)
+
+    # The CLI reports the project version, not a literal of its own.
+    add_test(NAME moq2ts-cli-version COMMAND moq2ts-cli --version)
+    set_tests_properties(moq2ts-cli-version PROPERTIES
+        PASS_REGULAR_EXPRESSION "moq2ts-cli ${PROJECT_VERSION}")
+    # --announce-early is for unmodified carriage.
+    add_test(NAME moq2ts-cli-announce-early COMMAND moq2ts-cli --announce-early
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-announce-early PROPERTIES
+        PASS_REGULAR_EXPRESSION "--announce-early needs --unmodified")
+    add_test(NAME moq2ts-cli-initial-group-id COMMAND moq2ts-cli --initial-group-id -1
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-initial-group-id PROPERTIES
+        PASS_REGULAR_EXPRESSION "--initial-group-id must be")
+    # --endpoints-file names the relays: --config and --endpoint, which name
+    # them too, are refused with it.
+    add_test(NAME moq2ts-cli-endpoints-file-config COMMAND moq2ts-cli --config none.json
+             --endpoints-file none.txt)
+    set_tests_properties(moq2ts-cli-endpoints-file-config PROPERTIES
+        PASS_REGULAR_EXPRESSION "--config cannot be combined with --endpoints-file")
+    add_test(NAME moq2ts-cli-endpoints-file-endpoint COMMAND moq2ts-cli --endpoints-file none.txt
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-endpoints-file-endpoint PROPERTIES
+        PASS_REGULAR_EXPRESSION "--endpoint and --endpoints-file cannot be combined")
+
+    # Pure V4L2 mode-selection logic test (no Qt/libav deps).
     add_executable(moq2ts-v4l2-selection-tests
         tests/v4l2_selection_test.cpp
         src/media/V4l2Capabilities.cpp
@@ -402,4 +537,183 @@ if(UNIX AND NOT APPLE)
     )
     target_include_directories(moq2ts-ts-ring-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME moq2ts-ts-ring-tests COMMAND moq2ts-ts-ring-tests)
+endif()
+
+# SRT listener mode: loopback test, only where SRT ingest is compiled in.
+if(UNIX AND NOT APPLE AND MOQ2TS_ENABLE_SRT AND MOQ2TS_SRT_USABLE)
+    enable_testing()
+    add_executable(moq2ts-srt-listener-tests tests/srt_listener_test.cpp)
+    target_include_directories(moq2ts-srt-listener-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-srt-listener-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-srt-listener-tests COMMAND moq2ts-srt-listener-tests)
+    set_tests_properties(moq2ts-srt-listener-tests PROPERTIES TIMEOUT 60)
+    add_executable(moq2ts-srt-link-stats-tests tests/srt_link_stats_test.cpp)
+    target_include_directories(moq2ts-srt-link-stats-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-srt-link-stats-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-srt-link-stats-tests COMMAND moq2ts-srt-link-stats-tests)
+endif()
+
+# MSFTS catalog test (Qt Core only), and packetizer test on synthetic TS
+# files. libav is linked when present, because the packetizer's duration
+# probe uses it.
+if(UNIX AND NOT APPLE)
+    enable_testing()
+    add_executable(moq2ts-msfts-catalog-tests
+        tests/msfts_catalog_test.cpp
+        src/media/MsftsMuxer.cpp
+    )
+    target_include_directories(moq2ts-msfts-catalog-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-msfts-catalog-tests PRIVATE ${CORE_QT_LIBS})
+    add_test(NAME moq2ts-msfts-catalog-tests COMMAND moq2ts-msfts-catalog-tests)
+
+    add_executable(moq2ts-m2ts-packetizer-tests
+        tests/m2ts_packetizer_test.cpp
+        src/media/M2tsPacketizer.cpp
+    )
+    target_include_directories(moq2ts-m2ts-packetizer-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-m2ts-packetizer-tests PRIVATE ${CORE_QT_LIBS})
+    if(TARGET PkgConfig::LIBAVFORMAT)
+        target_link_libraries(moq2ts-m2ts-packetizer-tests PRIVATE PkgConfig::LIBAVFORMAT PkgConfig::LIBAVUTIL)
+    endif()
+    add_test(NAME moq2ts-m2ts-packetizer-tests COMMAND moq2ts-m2ts-packetizer-tests)
+
+    add_executable(moq2ts-psi-assembler-tests
+        tests/psi_assembler_test.cpp
+        src/media/M2tsPacketizer.cpp
+    )
+    target_include_directories(moq2ts-psi-assembler-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-psi-assembler-tests PRIVATE ${CORE_QT_LIBS})
+    if(TARGET PkgConfig::LIBAVFORMAT)
+        target_link_libraries(moq2ts-psi-assembler-tests PRIVATE PkgConfig::LIBAVFORMAT PkgConfig::LIBAVUTIL)
+    endif()
+    add_test(NAME moq2ts-psi-assembler-tests COMMAND moq2ts-psi-assembler-tests)
+
+    add_executable(moq2ts-object-lookahead-tests tests/object_lookahead_test.cpp)
+    target_include_directories(moq2ts-object-lookahead-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-object-lookahead-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-object-lookahead-tests COMMAND moq2ts-object-lookahead-tests)
+
+    # Publishing the same Objects to several relays: the per-path queues and
+    # the fan-out, with test paths in place of the relays.
+    add_executable(moq2ts-redundant-publisher-tests tests/redundant_publisher_test.cpp)
+    target_include_directories(moq2ts-redundant-publisher-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-redundant-publisher-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-redundant-publisher-tests COMMAND moq2ts-redundant-publisher-tests)
+    set_tests_properties(moq2ts-redundant-publisher-tests PROPERTIES TIMEOUT 60)
+
+    add_executable(moq2ts-close-delay-tests tests/close_delay_test.cpp)
+    target_include_directories(moq2ts-close-delay-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-close-delay-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-close-delay-tests COMMAND moq2ts-close-delay-tests)
+    # The range of --close-delay.
+    add_test(NAME moq2ts-cli-close-delay COMMAND moq2ts-cli --close-delay 60001
+             --endpoint mock://local --namespace a --video none.ts)
+    set_tests_properties(moq2ts-cli-close-delay PROPERTIES
+        PASS_REGULAR_EXPRESSION "--close-delay must be")
+
+    # The /metrics text, the moqx name encoding, and the HTTP endpoint.
+    add_executable(moq2ts-metrics-snapshot-tests tests/metrics_snapshot_test.cpp)
+    target_include_directories(moq2ts-metrics-snapshot-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-metrics-snapshot-tests PRIVATE moq2ts-core)
+    target_compile_definitions(moq2ts-metrics-snapshot-tests PRIVATE
+        MOQ2TS_METRICS_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/tests/metrics_snapshot_golden.prom")
+    add_test(NAME moq2ts-metrics-snapshot-tests COMMAND moq2ts-metrics-snapshot-tests)
+
+    add_executable(moq2ts-metrics-label-encoding-tests tests/metrics_label_encoding_test.cpp src/app/MetricsSnapshot.cpp)
+    target_include_directories(moq2ts-metrics-label-encoding-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME moq2ts-metrics-label-encoding-tests COMMAND moq2ts-metrics-label-encoding-tests)
+
+    if(NETWORK_QT_LIBS)
+        add_executable(moq2ts-metrics-server-tests tests/metrics_server_test.cpp
+                       src/app/MetricsServer.cpp src/app/MetricsServer.h)
+        set_target_properties(moq2ts-metrics-server-tests PROPERTIES AUTOMOC TRUE)
+        target_include_directories(moq2ts-metrics-server-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(moq2ts-metrics-server-tests PRIVATE moq2ts-core ${NETWORK_QT_LIBS})
+        add_test(NAME moq2ts-metrics-server-tests COMMAND moq2ts-metrics-server-tests)
+        set_tests_properties(moq2ts-metrics-server-tests PROPERTIES TIMEOUT 60)
+
+        # A port that cannot be opened ends the CLI at start-up.
+        add_test(NAME moq2ts-cli-metrics-port-range COMMAND moq2ts-cli --metrics-port 70000
+                 --endpoint mock://local --namespace a --video none.ts)
+        set_tests_properties(moq2ts-cli-metrics-port-range PROPERTIES
+            PASS_REGULAR_EXPRESSION "--metrics-port must be")
+        add_test(NAME moq2ts-metrics-endpoint-guards
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/metrics-endpoint-guards.sh $<TARGET_FILE:moq2ts-cli>)
+        set_tests_properties(moq2ts-metrics-endpoint-guards PROPERTIES TIMEOUT 120)
+    endif()
+
+    add_executable(moq2ts-reconnect-policy-tests tests/reconnect_policy_test.cpp)
+    target_include_directories(moq2ts-reconnect-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME moq2ts-reconnect-policy-tests COMMAND moq2ts-reconnect-policy-tests)
+
+    if(NOT MOQ2TS_BUILD_WITH_MOCK_MOQXR)
+        add_executable(moq2ts-relay-unreachable-tests tests/relay_unreachable_test.cpp)
+        target_include_directories(moq2ts-relay-unreachable-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(moq2ts-relay-unreachable-tests PRIVATE moq2ts-core)
+        add_test(NAME moq2ts-relay-unreachable-tests COMMAND moq2ts-relay-unreachable-tests)
+        set_tests_properties(moq2ts-relay-unreachable-tests PROPERTIES TIMEOUT 300 LABELS slow)
+        add_executable(moq2ts-quic-idle-timeout-tests tests/quic_idle_timeout_test.cpp)
+        target_include_directories(moq2ts-quic-idle-timeout-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(moq2ts-quic-idle-timeout-tests PRIVATE moq2ts-core)
+        add_test(NAME moq2ts-quic-idle-timeout-tests COMMAND moq2ts-quic-idle-timeout-tests)
+    endif()
+
+    # LivePipeline on a FIFO with source gaps, as SRT ingest feeds it.
+    add_executable(moq2ts-live-pipeline-gap-tests tests/live_pipeline_gap_test.cpp)
+    target_include_directories(moq2ts-live-pipeline-gap-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-live-pipeline-gap-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-live-pipeline-gap-tests COMMAND moq2ts-live-pipeline-gap-tests)
+    set_tests_properties(moq2ts-live-pipeline-gap-tests PROPERTIES TIMEOUT 60)
+
+    # LivePipeline on a FIFO whose PAT changes: a new session with a new track.
+    add_executable(moq2ts-live-pipeline-pat-change-tests tests/live_pipeline_pat_change_test.cpp)
+    target_include_directories(moq2ts-live-pipeline-pat-change-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-live-pipeline-pat-change-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-live-pipeline-pat-change-tests COMMAND moq2ts-live-pipeline-pat-change-tests)
+    set_tests_properties(moq2ts-live-pipeline-pat-change-tests PROPERTIES TIMEOUT 90)
+
+    # The media timeline of a live track, trimmed to the accessible window.
+    add_executable(moq2ts-timeline-window-tests tests/timeline_window_test.cpp)
+    target_include_directories(moq2ts-timeline-window-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-timeline-window-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-timeline-window-tests COMMAND moq2ts-timeline-window-tests)
+
+    # The pipeline against the mock transport: how a live source ends.
+    add_executable(moq2ts-live-pipeline-end-tests tests/live_pipeline_end_test.cpp)
+    target_include_directories(moq2ts-live-pipeline-end-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-live-pipeline-end-tests PRIVATE moq2ts-core ${CORE_QT_LIBS})
+    add_test(NAME moq2ts-live-pipeline-end-tests COMMAND moq2ts-live-pipeline-end-tests)
+
+    # The pipeline while its live input is quiet.
+    add_executable(moq2ts-live-pipeline-idle-tests tests/live_pipeline_idle_test.cpp)
+    target_include_directories(moq2ts-live-pipeline-idle-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-live-pipeline-idle-tests PRIVATE moq2ts-core ${CORE_QT_LIBS})
+    add_test(NAME moq2ts-live-pipeline-idle-tests COMMAND moq2ts-live-pipeline-idle-tests)
+    set_tests_properties(moq2ts-live-pipeline-idle-tests PROPERTIES TIMEOUT 60)
+endif()
+
+# MPTS tests, only where the MPTS sources are compiled in.
+if(UNIX AND NOT APPLE AND MOQ2TS_MPTS_BUILT)
+    enable_testing()
+    add_executable(moq2ts-packet-queue-tests tests/packet_queue_device_test.cpp)
+    target_include_directories(moq2ts-packet-queue-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-packet-queue-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-packet-queue-tests COMMAND moq2ts-packet-queue-tests)
+
+    add_executable(moq2ts-mpts-fanout-tests tests/mpts_fanout_test.cpp)
+    target_include_directories(moq2ts-mpts-fanout-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-mpts-fanout-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-mpts-fanout-tests COMMAND moq2ts-mpts-fanout-tests)
+    set_tests_properties(moq2ts-mpts-fanout-tests PROPERTIES TIMEOUT 120)
+
+    add_executable(moq2ts-mpts-pipeline-tests tests/mpts_pipeline_test.cpp)
+    target_include_directories(moq2ts-mpts-pipeline-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-mpts-pipeline-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-mpts-pipeline-tests COMMAND moq2ts-mpts-pipeline-tests)
+    set_tests_properties(moq2ts-mpts-pipeline-tests PROPERTIES TIMEOUT 180)
+
+    add_executable(moq2ts-publisher-spec-tests tests/publisher_spec_test.cpp)
+    target_include_directories(moq2ts-publisher-spec-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(moq2ts-publisher-spec-tests PRIVATE moq2ts-core)
+    add_test(NAME moq2ts-publisher-spec-tests COMMAND moq2ts-publisher-spec-tests)
 endif()

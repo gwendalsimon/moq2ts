@@ -1,4 +1,4 @@
-# Developer Guide — MOQ2TS Publisher
+# Developer Guide — MOQ2TS Publisher and Receiver
 
 ## Purpose
 
@@ -13,7 +13,9 @@ media publishing. It currently provides:
 6. In-process camera/microphone capture through libavdevice/libavformat
 7. Preview tab for selected camera/microphone video and audio level verification
 8. MSF timeline side-track publication for wall-clock correlation
-9. Publication through an adapter that defaults to a deterministic mock path
+9. Publication through moqxr, with an explicit local `mock://` path for testing
+10. A standalone moq5 receiver for draft-22 MSF MPEG-TS tracks, with source
+    packet output and live transport counters
 
 ## Runtime flow
 
@@ -36,7 +38,7 @@ media publishing. It currently provides:
   validates sync bytes.
 - `LibavCaptureSource` opens selected devices through libavdevice, transcodes
   to H.264 plus AAC/Opus, muxes MPEG-TS into an in-memory AVIO sink, extracts
-  PAT/PMT as `initData`, and emits 188-byte TS packet objects.
+  PAT/PMT for a root `initDataList` entry, and emits 188-byte TS packet objects.
 - On Linux/V4L2, `LibavCaptureSource` probes the selected camera's device nodes
   (`V4l2Capabilities`) and prefers an MJPEG mode that meets the requested
   width/height/fps, opening it with `input_format=mjpeg`; it falls back to raw
@@ -56,23 +58,25 @@ media publishing. It currently provides:
   muxer interleaver is flushed at each IDR so the byte offset is the exact start
   of the keyframe's TS packets, making each MOQT group start on a random-access
   point. The GOP is bounded by `keyframeIntervalMs` so IDRs recur periodically.
-- `M2tsPacketizer` scans PAT/PMT, selects one program, and filters media
-  objects to PAT, selected PMT, selected PCR PID, and that program's elementary
-  PIDs. Packets from other programs and null packets are not published.
+- In `per-program` mode, `M2tsPacketizer` scans PAT/PMT, selects one program,
+  and filters media objects to a rewritten PAT, selected PMT, selected PCR PID,
+  and that program's elementary PIDs. Other programs and null packets are
+  dropped unless optional retention applies. In an unmodified mode, it forwards
+  all source packets unchanged.
 - `MsftsMuxer` builds the MSF catalog: an `mpeg2ts` media track plus an
   optional media-timeline side-track. The media track carries MSF common
   fields (`isLive`, `role`, `mimeType`, `targetLatency` when live, optional
   `bitrate`) and MSFTS mpeg2ts fields (`mpeg2tsMode`, `mpeg2tsPacketSize`,
   `mpeg2tsProgramNumber` and optional `mpeg2tsPcrPid` on the `per-program`
-  mode, and `mpeg2tsRandomAccess` when every group starts on a random-access
-  point).
+  and `unmodified-program` modes, and `mpeg2tsRandomAccess` when the first
+  Object of every Group contains a random access point).
 - `MsftsMuxer` also adds a `<stream>.timeline` track of MSF
-  `type: "mediatimeline"` that `depends` on the media track.
+  `packaging: "mediatimeline"` that `depends` on the media track.
 - Whole source packets are grouped into MOQT Object payloads and exposed to
   `MoqxrPublisher::publishLiveObjects(...)`.
-- `LivePipeline` interleaves timeline objects at stream start and roughly once
-  per second. These timeline objects map the most recent media object to Unix
-  wall-clock time in milliseconds.
+- `LivePipeline` adds one timeline record per media Group and publishes the
+  records of the accessible window as the first Object of the timeline Group
+  of the same number (MSF Section 7.3).
 
 ## File-level map
 
@@ -95,9 +99,30 @@ media publishing. It currently provides:
   - Detects TS/M2TS packet size.
   - Emits object payloads made only from whole source packets.
   - Scans the initial packet window for PAT and PMT packets, preserves those
-    packets in source-packet form, and exposes them for catalog `initData`.
+    packets in source-packet form, and exposes them for the catalog's root
+    `initDataList` entry.
   - Filters MPTS inputs down to the selected program's PSI/PCR/elementary PIDs
-    before objectization.
+    before objectization, with a PAT rewritten to list that program only.
+  - Keeps the conditional access packets of the selected program: the ECM
+    PIDs of its PMT CA_descriptors, the CAT rewritten to the CA systems those
+    ECMs use, and the EMM PIDs that the CAT gives for them.
+  - With `--retain-si`, reduces the SDT actual to the carried service and
+    keeps only that service's EIT actual sections. SDT other and EIT other
+    go. The NIT, BAT, TDT, and TOT pass unchanged.
+  - Follows PAT and PMT changes during the session. A per-program track ends
+    when its program leaves the PAT. When the PAT of a live unmodified source
+    stops describing its track (the single program changes its number, the PAT
+    lists a second program, or a multiplex is left with one program), the
+    packetizer asks for a restart (`patRestartRequested`). moqxr cannot add a
+    track to a session, so `LivePipeline` ends the session and starts the next
+    one on the same device: a new packetizer reads the PSI as it is now, and the
+    catalog lists the new track only (`program-N` or `mux-N`, N counting the
+    sessions). Subscribers subscribe again. A file source keeps the old
+    behavior and ends. When the change alters initData,
+    `LivePipeline::updateCatalog` publishes a new independent catalog before
+    the Object that carries the change (MSF -01 Section 5.3 forbids changing
+    a declared track). The other catalog fields keep their values from the
+    start.
 
 - `src/media/LibavCaptureSource.*`
   - Optional direct libavdevice capture path.
@@ -133,8 +158,8 @@ media publishing. It currently provides:
 
 - `src/publish/MoqxrPublisher.*`
   - Provides `IMoqOutput` interface.
-  - Mock implementation logs payload sends.
-  - `MOQ2TS_HAS_MOQXR` compile section is the hook for real SDK wiring.
+  - Real builds call the moqxr SDK; the `mock://` path logs catalog and object
+    metadata without sending payloads to a relay.
 
 - `CMakeLists.txt`
   - UI + dependencies + optional feature toggles.
@@ -143,7 +168,8 @@ media publishing. It currently provides:
 
 | Feature        | Toggle | Required to enable | Code path |
 |----------------|--------|-------------------|----------|
-| Mock publisher | `MOQ2TS_BUILD_WITH_MOCK_MOQXR` | none | default ON |
+| Mock publisher | `MOQ2TS_BUILD_WITH_MOCK_MOQXR` | none | explicit ON; default OFF |
+| MOQT publisher | `MOQXR_SOURCE_DIR` or `MOQXR_SDK_DIR` | moqxr source or SDK | default real build; sibling `../moqxr` source is the default location |
 | Device listing | auto-detected | libavdevice/platform APIs or Qt Multimedia fallback | UI enumeration only |
 | Device capture | auto-detected | libavdevice/libswscale/libswresample | camera/mic to MPEG-TS |
 | OpenH264 path  | `MOQ2TS_ENABLE_OPENH264`     | libopenh264          | encoder integration |
@@ -152,25 +178,22 @@ media publishing. It currently provides:
 
 ### Bookworm build modes
 
-The Bookworm script defaults to mock publisher mode:
+The Bookworm script defaults to a real moqxr build using the sibling
+`../moqxr` checkout:
 
 ```bash
 ./scripts/build-debian-bookworm.sh
 ```
 
-Mock publisher mode is for local pipeline testing and only accepts endpoints
-starting with `mock://`, such as `mock://local`. A real relay URL in a mock build
-is rejected with an explicit error.
-
-To publish to a real relay, build against the sibling `../moqxr` checkout:
+For local pipeline testing without a relay, request mock mode explicitly:
 
 ```bash
-MOQ2TS_BUILD_WITH_MOCK_MOQXR=OFF ./scripts/build-debian-bookworm.sh
+MOQ2TS_BUILD_WITH_MOCK_MOQXR=ON ./scripts/build-debian-bookworm.sh
 ```
 
-The script runs the container as the current user and mounts `../moqxr` read-only
-when the sibling checkout exists. Build output should remain owned by the current
-user under `build-bookworm`.
+The mock build accepts only `mock://` endpoints. The script runs the container
+as the current user and mounts `../moqxr` read-only when that checkout exists.
+Build output remains under `build-bookworm`.
 
 ## Integrating the real moqxr API
 
@@ -193,10 +216,10 @@ Suggested mapping:
   teardown is bounded, so pressing Stop never freezes the UI. (Implemented in
   the sibling `../moqxr` `MoqtSession` plus `LivePipeline`/`main.cpp` here.)
 
-The real-linked path is compiled only when `MOQ2TS_BUILD_WITH_MOCK_MOQXR=OFF`.
-With the default mock build, `MoqxrPublisher::connect()` accepts only
-`mock://...` endpoints. This avoids confusing real relay URLs with successful
-local mock sessions.
+The real-linked path is the default build. The UI and CLI still start with
+`mock://local`; enter a `moqt://` or `https://` relay URL to publish over MOQT.
+In an explicit mock build, `MoqxrPublisher::connect()` accepts only
+`mock://...` endpoints.
 
 ## Draft MSFTS conformance notes
 
@@ -204,30 +227,28 @@ The media Object payload is only consecutive source packets. Do not prepend
 private headers. Object payload length must be a multiple of
 `mpeg2tsPacketSize`.
 
-`initData` is Base64 of whole source packets. For 188-byte TS this means PAT
+The root `initDataList` entry holds Base64 of whole source packets, referenced
+from the media track by `initRef`. For 188-byte TS this means PAT
 and PMT packets beginning with sync byte `0x47`; for 192-byte M2TS this means
 the four-byte timestamp prefix is retained and sync byte `0x47` remains at
 offset 4.
 
-For an MPTS input, `mpeg2tsProgramNumber` identifies the selected program. The
-published media track is program-filtered; it is not a raw pass-through of every
-PID in the source multiplex.
+For a `per-program` MPTS input, `mpeg2tsProgramNumber` identifies the selected
+program and the media track is filtered. An `unmodified-multiplex` track forwards
+all source packets and names a reference program only when one is selected.
 
 ## Catalog shape
 
 `MsftsMuxer::catalogJson` emits a compact MSF catalog (`draft-ietf-moq-msf-01`
 common fields plus `draft-gregoire-moq-msfts` mpeg2ts fields). This encoder
-only produces the `unmodified-multiplex` and `per-program` values of the
-required `mpeg2tsMode` field. A live capture catalog (`per-program`) looks
-like:
+produces the `unmodified-program`, `unmodified-multiplex`, and `per-program`
+values of the required `mpeg2tsMode` field, and never `es-packets`. A live
+capture catalog (`per-program`) looks like:
 
 ```json
 {
   "version": "draft-01",
   "generatedAt": 1779416505123,
-  "initDataList": [
-    { "id": "init-program-1", "type": "inline", "data": "R0AAEAAAs...==" }
-  ],
   "tracks": [
     {
       "name": "program-1",
@@ -245,18 +266,30 @@ like:
     },
     {
       "name": "program-1.timeline",
-      "type": "mediatimeline",
+      "packaging": "mediatimeline",
       "depends": ["program-1"],
       "mimeType": "application/json"
     }
+  ],
+  "initDataList": [
+    { "id": "init-program-1", "type": "inline", "data": "R0AAEAAAs...==" }
   ]
 }
 ```
 
-An `unmodified-multiplex` (`--transparent`) track omits
-`mpeg2tsProgramNumber`, `mpeg2tsPcrPid`, `mpeg2tsMuxRate`, and
-`mpeg2tsSiPids` — the draft requires them absent when the publisher selects
-no program.
+An `--unmodified` track is `unmodified-program` when the source PAT lists one
+program. It then carries `mpeg2tsProgramNumber` and `mpeg2tsPcrPid` like a
+`per-program` track. Otherwise it is `unmodified-multiplex`, named `mux-1`.
+With `--program N` it is named `mux-1-pN`, and its `mpeg2tsProgramNumber` and
+`mpeg2tsPcrPid` name N as the reference program, on whose PCR a subscriber
+paces the multiplex. Without `--program` the catalog names no program. The
+initialization data is the source PAT with the PMT of the reference program
+(draft "Use of MSF Initialization Data"). The draft does not say which PMT a
+multiplex without one carries. moq2ts carries the PMT of the first program in
+the PAT. Neither unmodified mode carries `mpeg2tsMuxRate`; the multiplex also
+omits `mpeg2tsSiPids`. A live source then goes on in a new session with an
+unmodified-program track when the PAT lists one program; the track ends when
+the reference program leaves the PAT.
 
 Field presence is conditional:
 
@@ -265,20 +298,44 @@ Field presence is conditional:
 - `targetLatency` is present only when `isLive` is true (MSF 5.1.16); `trackDuration`
   is the inverse — VOD only, present only when `isLive` is false and the value is
   positive (MSF 5.1.37).
-- `bitrate` is emitted only when greater than zero.
-- `mpeg2tsProgramNumber`, `mpeg2tsPcrPid`, `mpeg2tsMuxRate`, and
-  `mpeg2tsSiPids` are emitted only in `per-program` mode; `mpeg2tsPcrPid` is
-  further gated on being known (PID >= 0).
+- `bitrate` is the MSF maximum bitrate (MSF 5.2.22), which MUST be given for a video
+  track. For a TS source it comes from the stream, in this order: the rate measured
+  from the PCR when it is constant (an unmodified track of a source with null
+  stuffing); else `--mux-rate`; else the mux rate measured for a single-program
+  source; else the rate measured over the first second, with a warning that the
+  track can exceed it; else `--video-bitrate`, with a warning. The capture path
+  declares the `--video-bitrate` it encodes to. It is emitted only when greater
+  than zero.
+- `mpeg2tsProgramNumber` and `mpeg2tsPcrPid` are emitted outside
+  `unmodified-multiplex`, and in it only with `--program`.
+  `mpeg2tsMuxRate` is emitted only in `per-program` mode when positive.
+- `mpeg2tsSiPids` is emitted only in `per-program` mode.
 - `mpeg2tsTimestampMode` is valid only for 192-octet source packets and MUST
   NOT appear for 188.
-- `mpeg2tsRandomAccess` is advertised only when every MOQT group begins at a
-  random-access point.
+- `mpeg2tsRandomAccess` is advertised only when the first Object of every
+  Group contains a random access point. A live source (pipe or FIFO)
+  drops the packets before its first random access point and declares it,
+  if the source sets the random_access_indicator on its video PID (or on the
+  PCR PID without video). On `unmodified-multiplex`, these are the points of
+  the reference program, and a multiplex without one declares nothing. A
+  file keeps byte 0 and does not declare it. SRT also omits the field: its
+  recovery safety fallback may start a Group without a random access point.
+  Groups longer than 2 seconds give an operational warning, not a draft violation.
+  A source that has shown no random access point yet (radio programs and some
+  encoders never set the indicator) would stay in Group 0 and give a Next Group
+  Start subscriber nothing, so a Group starts at the next PES start of the group
+  PID once 2 seconds of PCR time passed since the last start. This only runs
+  until the first random access point; the field stays undeclared. The look-ahead
+  for the first random access point of a live source stops at 10 s of PCR time
+  or 20,000 packets, whichever comes first, so a low-rate source does not wait
+  minutes for the track to start; a source with a GOP longer than 10 s starts
+  without random access too.
 
 ## Timeline track
 
 The timeline track is separate from the M2TS media track so media object payloads
 remain draft-MSFTS-clean. It is an MSF media timeline track
-(`draft-ietf-moq-msf-00` Section 7.2): MSF `type: "mediatimeline"`, a `depends`
+(`draft-ietf-moq-msf-01` Section 7.2): MSF `packaging: "mediatimeline"`, a `depends`
 list naming the media track(s) it applies to, and an `application/json` MIME
 type (see the catalog example above).
 
@@ -290,10 +347,20 @@ records, where each record is a three-item array
 ```
 
 with the items being `mediaPresentationTimeMs`, `[groupId, objectId]`, and
-`wallclockMs` (milliseconds since the Unix epoch, `0` when unknown). A single
-timeline object carries one record. `LivePipeline` emits one at stream start and
-then roughly once per second (every `1000 / fragmentDurationMs` media objects),
-mapping the most recent media object's presentation time to wall-clock time.
+`wallclockMs` (milliseconds since the Unix epoch), each the floor in integral
+milliseconds (MSF Section 7.1.1).
+
+`LivePipeline` adds one record per media Group. The record points at the first
+Object of the Group that starts a video PES, and carries that PES's PTS. The
+capture path reads the PTS from its own muxed bytes. The wallclock time is the publish
+time on a live source and `0` on a VOD file.
+
+MSF Section 7.3 makes the first Object of each timeline Group an independent
+timeline. The timeline track therefore publishes one Object per media Group, in
+the Group of the same number, and that Object carries the records of the
+accessible window (`--accessible-window`, 300 s by default), as the editor's
+copy of MSF asks. The window is measured on the steady clock, so a wallclock
+step does not move it.
 
 ## Runtime operational guidance
 
@@ -308,15 +375,13 @@ mapping the most recent media object's presentation time to wall-clock time.
 - Normal speech should move the audio meters. The UI maps normalized RMS to a
   `-60 dBFS` to `0 dBFS` display range instead of showing raw linear samples.
 
-## Known limitations in this scaffold
+## Known limitations
 
 - Audio/video synchronization is intentionally simplified.
 - Capture device naming is platform-specific. Linux uses `v4l2` for camera IDs
   and PulseAudio device names for microphones; Windows uses DirectShow-style
   names; macOS uses AVFoundation names.
-- The sample MSFTS frameizer is draft-oriented and not the authoritative final
-  wire format.
-- Program filtering preserves source PAT/PMT packet bytes in `initData`; it does
-  not rewrite PAT sections to remove other program entries yet.
-- No retransmission/back-pressure strategy is included yet.
+- MOQT transport drafts 14, 16, 17, 18, 21, and 22 are supported by the
+  adapter when linked with moqxr v0.4.4 or newer. New sessions default to 22;
+  the relay must accept the selected version.
 - No auth/token refresh path is implemented in the publisher adapter.
